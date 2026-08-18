@@ -15,28 +15,50 @@ import (
 type RouteLogger struct {
 	key func(Request) string
 
-	rc map[string]chan Request
-	mu sync.Mutex
+	rc    map[string]chan Request
+	mu    sync.Mutex
+	store Store
+}
+
+// RouteLoggerOption configures optional behavior on a RouteLogger constructed
+// via NewRouteLogger.
+type RouteLoggerOption func(*RouteLogger)
+
+// WithStore configures a RouteLogger to cooperate with the same RouteLogger
+// running in other processes through s. Without this option, a RouteLogger
+// behaves exactly as it always has: single-process, in-memory only.
+func WithStore(s Store) RouteLoggerOption {
+	return func(rl *RouteLogger) {
+		rl.store = s
+	}
 }
 
 // NewRouteLogger takes a key function which can generate a string key based
 // upon the given Request.  This key will be used to notify goroutines blocked
 // on RouteLogger.Wait.
-func NewRouteLogger(key func(Request) string) *RouteLogger {
-	return &RouteLogger{
-		rc:  make(map[string]chan Request),
-		key: key,
+func NewRouteLogger(key func(Request) string, opts ...RouteLoggerOption) *RouteLogger {
+	rl := &RouteLogger{
+		rc:    make(map[string]chan Request),
+		key:   key,
+		store: localStore{},
 	}
+	for _, o := range opts {
+		o(rl)
+	}
+	return rl
 }
 
 func (s *RouteLogger) Record(r Request) {
 	events.Debug("%+v", r)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	k := s.key(r)
 	c, ok := s.rc[k]
+	s.mu.Unlock()
 
 	if !ok {
+		if err := s.store.Forward(k, r); err != nil {
+			events.Debug("store forward failed: %+v", err)
+		}
 		return
 	}
 
@@ -52,14 +74,22 @@ func (s *RouteLogger) Record(r Request) {
 // returns an error if the key already exists in the map. Keys must be unique
 func (s *RouteLogger) Sent(key string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if _, ok := s.rc[key]; ok {
+		s.mu.Unlock()
 		return errors.Errorf("key %s already sent", key)
 	}
 	// Channel buffer 1 prevents the race between receiving an event on the
 	// webhook and calling `Wait`.  Otherwise, the event would be dropped in
 	// the select statement for Record
 	s.rc[key] = make(chan Request, 1)
+	s.mu.Unlock()
+
+	if err := s.store.Publish(key); err != nil {
+		s.mu.Lock()
+		delete(s.rc, key)
+		s.mu.Unlock()
+		return err
+	}
 	return nil
 }
 
@@ -141,4 +171,5 @@ func (s *RouteLogger) Delete(key string) {
 	s.mu.Lock()
 	delete(s.rc, key)
 	s.mu.Unlock()
+	s.store.Unpublish(key)
 }
