@@ -50,10 +50,7 @@ func NewRouteLogger(key func(Request) string, opts ...RouteLoggerOption) *RouteL
 
 func (s *RouteLogger) Record(r Request) {
 	events.Debug("%+v", r)
-	s.mu.Lock()
-	k := s.key(r)
-	c, ok := s.rc[k]
-	s.mu.Unlock()
+	k, c, ok := s.lookup(r)
 
 	if !ok {
 		if err := s.store.Forward(k, r); err != nil {
@@ -68,6 +65,17 @@ func (s *RouteLogger) Record(r Request) {
 	default:
 		events.Debug("chan full, dropping request")
 	}
+}
+
+// lookup finds the channel registered for the request's key, if any. It
+// holds s.mu via defer so a panic in s.key (caller-supplied) can't leave
+// the mutex locked.
+func (s *RouteLogger) lookup(r Request) (string, chan Request, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := s.key(r)
+	c, ok := s.rc[k]
+	return k, c, ok
 }
 
 // Sent prepares RouteLogger to be able to handle the incoming request Sent
@@ -169,7 +177,11 @@ func (s *RouteLogger) WaitN(ctx context.Context, n int, keys ...string) ([]Reque
 // resources. Not doing so results in a leak.
 func (s *RouteLogger) Delete(key string) {
 	s.mu.Lock()
+	_, ok := s.rc[key]
 	delete(s.rc, key)
 	s.mu.Unlock()
-	s.store.Unpublish(key)
+
+	if ok {
+		s.store.Unpublish(key)
+	}
 }
